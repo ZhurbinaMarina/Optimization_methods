@@ -85,8 +85,8 @@ class Dynamics:
         purse = state[-1] - cost
         if purse < 0:
             return None
-        for f, floor in zip(fresh, self.floors):
-            if f < floor:
+        for q, f, floor in zip(move, fresh, self.floors):
+            if q < 0 and f < floor:
                 return None
         return fresh, purse
 
@@ -99,15 +99,18 @@ class Dynamics:
 
     def budget(self, state):
         total = state[-1]
-        for s, floor, fee in zip(state, self.floors, self.fees):
-            total += (s - floor) * (100 - fee) // 100
+        for s, floor, lot, unit in zip(state[:-1], self.floors, self.lots, self.sell_unit):
+            if s > floor:
+                max_sell = (s - floor) // lot
+                total += max_sell * unit
         return total
 
     def bounds(self, state):
         budget = self.budget(state)
         spans = []
-        for s, floor, lot, unit in zip(state, self.floors, self.lots, self.buy_unit):
-            lo = (floor - s + lot - 1) // lot
+        for s, floor, lot, unit in zip(state[:-1], self.floors, self.lots, self.buy_unit):
+            max_sell = max(0, (s - floor) // lot) if s >= floor else 0
+            lo = -max_sell
             hi = budget // unit
             if lo > hi:
                 return None
@@ -128,7 +131,8 @@ class Dynamics:
         spend = U * np.where(U > 0, self.buy_arr, self.sell_arr)
         purse_left = state[-1] - spend.sum(axis=1)
         fresh = np.array(state[:-1], dtype=np.int64)[None, :] + U * self.lot_arr[None, :]
-        ok = (purse_left >= 0) & (fresh >= self.floor_arr[None, :]).all(axis=1)
+        floor_ok = ((U >= 0) | (fresh >= self.floor_arr[None, :])).all(axis=1)
+        ok = (purse_left >= 0) & floor_ok
         return U[ok]
 
     def _slices_three(self, state, spans):
@@ -201,15 +205,26 @@ class Dynamics:
 
 def _leaf_value(dyn, state, hold_only):
     last = len(dyn.phases) - 1
-    if hold_only:
-        got = dyn.hold_row(last, state)
-        if got is None:
-            return BAD
-        F, _ = got
-    else:
-        _, F, _ = dyn.options(last, state, with_next=False)
-        if F.shape[0] == 0:
-            return BAD
+
+    # Считаем средний ожидаемый множитель для каждого актива на последнем этапе
+    mean_k = [
+        sum(p * row[i] for p, row in zip(dyn.p[last], dyn.phases[last].k))
+        for i in range(len(dyn.lots))
+    ]
+    # Проверяем строгое условие лежат ли все множители строго между порогами комиссий
+    # Если да — доказано, что любая сделка уменьшает капитал, оптимально ничего не делать
+    all_between_fees = all(
+        (1.0 - a.fee) < mk < (1.0 + a.fee)
+        for a, mk in zip(dyn.assets, mean_k)
+    )
+    if all_between_fees or hold_only:
+        gain = sum(s * (mk - 1.0) for s, mk in zip(state[:-1], mean_k))
+        return float(gain)
+
+    # Общая ветка для любых других данных
+    _, F, _ = dyn.options(last, state, with_next=False)
+    if F.shape[0] == 0:
+        return BAD
     scores = F.astype(float) @ dyn.p_arr[last]
     return float(scores[int(np.argmax(scores))])
 
@@ -306,11 +321,21 @@ class DpSolver:
 
     def leaf_move(self, state):
         dyn = self.dyn
-        t = len(dyn.phases) - 1
-        U, F, _ = dyn.options(t, state, with_next=False)
+        last = len(dyn.phases) - 1
+        mean_k = [
+            sum(p * row[i] for p, row in zip(dyn.p[last], dyn.phases[last].k))
+            for i in range(len(dyn.lots))
+        ]
+        all_between_fees = all(
+            (1.0 - a.fee) < mk < (1.0 + a.fee)
+            for a, mk in zip(dyn.assets, mean_k)
+        )
+        if all_between_fees:
+            return (0,) * len(dyn.lots)
+        U, F, _ = dyn.options(last, state, with_next=False)
         if U.shape[0] == 0:
             raise RuntimeError("Траектория оптимальной политики попала в состояние без допустимых управлений")
-        scores = F.astype(float) @ dyn.p_arr[t]
+        scores = F.astype(float) @ dyn.p_arr[last]
         return tuple(int(q) for q in U[int(np.argmax(scores))])
 
     def tables(self, hold_only, stamp, workers=1):
