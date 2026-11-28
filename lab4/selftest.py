@@ -5,13 +5,12 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from engine import SCALE, Dynamics, DpSolver
+from engine import Dynamics, DpSolver
 from variant import Asset, Phase
 
 FAILS = []
 
 def check(num, title, inp, expected, actual, ok):
-    mark = "СОВПАДАЕТ" if ok else "ОШИБКА"
     print(f"Тест {num}. {title}")
     print(f"  вход:       {inp}")
     print(f"  ожидаемо:   {expected}")
@@ -20,27 +19,50 @@ def check(num, title, inp, expected, actual, ok):
         FAILS.append(num)
     print()
 
-def brute(dyn, t, state):
-    if t == len(dyn.phases):
+def independent_brute(asset, cash, lot, floor, fee, phases, step=0):
+    """
+    Независимый полный перебор стратегий без использования методов Dynamics.
+    Самостоятельно генерирует допустимые пакеты и рассчитывает ожидаемый прирост.
+    """
+    if step == len(phases):
         return 0.0
-    U, F, Next = dyn.options(t, state)
-    if U.shape[0] == 0:
-        return float("-inf")
+
+    moves = []
+    # Покупки в пределах доступных денежных средств
+    max_buy = int(cash // (lot * (1.0 + fee)))
+    for v in range(max_buy + 1):
+        moves.append(v)
+
+    # Продажи только с сохранением минимального остатка
+    max_sell = int(asset // lot)
+    for v in range(1, max_sell + 1):
+        if asset - v * lot >= floor:
+            moves.append(-v)
+
     best = float("-inf")
-    k = 0
-    while k < U.shape[0]:
-        move = tuple(int(q) for q in U[k])
-        fresh, purse = dyn.make_deals(state, move)
-        acc = 0.0
-        c = 0
-        while c < len(dyn.p[t]):
-            nxt = dyn.grow(fresh, purse, t, c)
-            gain = (sum(nxt) - sum(state)) / SCALE
-            acc += dyn.p[t][c] * (gain + brute(dyn, t + 1, nxt))
-            c += 1
-        if acc > best:
-            best = acc
-        k += 1
+    p_list = phases[step].p
+    k_list = [row[0] for row in phases[step].k]
+
+    for v in moves:
+        if v >= 0:
+            cost = v * lot * (1.0 + fee)
+            c_after = cash - cost
+            s_after = asset + v * lot
+        else:
+            revenue = (-v) * lot * (1.0 - fee)
+            c_after = cash + revenue
+            s_after = asset + v * lot
+
+        exp_gain = 0.0
+        for prob, mult in zip(p_list, k_list):
+            s_next = s_after * mult
+            c_next = c_after
+            step_gain = (s_next + c_next) - (asset + cash)
+            exp_gain += prob * (step_gain + independent_brute(s_next, c_next, lot, floor, fee, phases, step + 1))
+
+        if exp_gain > best:
+            best = exp_gain
+
     return best
 
 def solve(assets, phases, start):
@@ -53,12 +75,11 @@ def case_brute_small():
               Phase(p=(0.5, 0.5), k=((1.2,), (0.9,))))
     start = (100.0, 200.0)
     sol, _ = solve(assets, phases, start)
-    dyn = Dynamics(assets, phases, start)
-    bf = brute(dyn, 0, dyn.start)
+    bf = independent_brute(start[0], start[1], assets[0].lot, assets[0].floor, assets[0].fee, phases)
     ok = abs(sol.root - bf) < 1e-9 and abs(sol.root - 21.0) < 1e-9
     check(1, "Полный перебор всех политик на малом примере (2 этапа, 1 актив)",
           "старт (100; 200), лот 100, комиссия 10%, коэфф. 1.5/0.5 и 1.2/0.9",
-          f"ДП = перебор = 21.00 д.е. (ручной расчёт)",
+          "ДП = перебор = 21.00 д.е. (ручной расчёт)",
           f"ДП = {sol.root:.2f}, перебор = {bf:.2f}", ok)
 
 def case_zero_resource():
@@ -99,7 +120,7 @@ def case_all_in_one_asset():
     phases = (Phase(p=(1.0,), k=((2.0,),)),)
     sol, solver = solve(assets, phases, (0.0, 60.0))
     first = sol.paths[0].moves[0]
-    bf = brute(Dynamics(assets, phases, (0.0, 60.0)), 0, Dynamics(assets, phases, (0.0, 60.0)).start)
+    bf = independent_brute(0.0, 60.0, assets[0].lot, assets[0].floor, assets[0].fee, phases)
     ok = abs(sol.root - 60.0) < 1e-9 and first == (3,) and abs(bf - sol.root) < 1e-9
     check(5, "Весь ресурс - в один актив",
           "один актив лот 20 без комиссий, старт (0; 60), рост 2.00",
@@ -128,10 +149,22 @@ def case_bad_inputs():
         msg3 = str(err)
     ok = ok1 and ok2 and ok3
     check(6, "Некорректные входные данные",
-          "отрицательный ресурс; строка коэффициентов короче списка ситуаций; "
-          "вероятности с суммой 0.7",
+          "отрицательный ресурс; строка коэффициентов короче списка ситуаций; вероятности с суммой 0.7",
           "три отказа с пояснением, расчёт не запускается",
           f"отказ 1: {msg1}; отказ 2: {msg2}; отказ 3: {msg3}", ok)
+
+def case_floor_violation_on_sale():
+    assets = (Asset("A", lot=25.0, floor=30.0, fee=0.04),)
+    phases = (Phase(p=(1.0,), k=((1.0,),)),)
+    dyn = Dynamics(assets, phases, (50.0, 100.0))
+    U, _, _ = dyn.options(0, dyn.start)
+    moves = [tuple(int(q) for q in u) for u in U]
+    forbidden_present = any(m[0] < 0 for m in moves)
+    ok = not forbidden_present
+    check(7, "Проверка ограничения остатка при продаже",
+          "актив 50 д.е., лот 25 д.е., минимум 30 д.е.; продажа оставляет 25 < 30",
+          "продажа (-1) заблокирована и исключена из допустимых ходов",
+          f"найденные ходы на продажу: {[m for m in moves if m[0] < 0]}", ok)
 
 def main():
     print("Самопроверка: полный перебор и тесты по п. 8.3 методички\n")
@@ -141,7 +174,8 @@ def main():
     case_multiple_optima()
     case_all_in_one_asset()
     case_bad_inputs()
-    total = 6
+    case_floor_violation_on_sale()
+    total = 7
     good = total - len(FAILS)
     print(f"Итог: пройдено {good}/{total}")
     if FAILS:
