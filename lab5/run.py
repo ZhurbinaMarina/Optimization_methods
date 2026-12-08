@@ -86,6 +86,25 @@ def measure(method, test, max_nfe, seed, method_params=None):
     return row, result
 
 
+def parse_params(items):
+    """ разбирает аргументы --param вида ключ=значение в словарь параметров метода """
+
+    params = {}
+    for item in items:
+        key, sep, raw = item.partition("=")
+        if not sep or not key:
+            raise ValueError(f"Ожидался аргумент вида ключ=значение: {item}")
+        for cast in (int, float):
+            try:
+                params[key] = cast(raw)
+                break
+            except ValueError:
+                continue
+        else:
+            params[key] = raw
+    return params
+
+
 # ----- серии запусков и статистика -----
 
 def summarize(rows):
@@ -143,10 +162,19 @@ def main():
     parser.add_argument("--seed", type=int, default=1)
     parser.add_argument("--runs", type=int, default=1)
     parser.add_argument("--max-nfe", type=int, default=10_000)
+    parser.add_argument("--param", action="append", default=[],
+                        help="параметр метода вида ключ=значение, можно повторять")
+    parser.add_argument("--tag", default="",
+                        help="метка, добавляемая к имени файла результатов")
     args = parser.parse_args()
     try:
+        method_params = parse_params(args.param)
+    except ValueError as error:
+        parser.error(str(error))
+    try:
         test = get_function(args.func)
-        rows = series(METHODS[args.method], test, args.runs, args.max_nfe, args.seed)
+        rows = series(METHODS[args.method], test, args.runs, args.max_nfe, args.seed,
+                      method_params)
     except (ValueError, KeyError) as error:
         parser.error(str(error))
     for row in rows:
@@ -155,7 +183,8 @@ def main():
               f"f(x*)={row['f']:.10g}  NFE={row['nfe']}  время={row['time_s']:.4f} с  {status}")
         print("JSON:", json.dumps({"func": args.func, "method": args.method, **row}, ensure_ascii=False))
     if args.runs > 1:
-        path = ROOT / "results" / f"{args.method}_{args.func}_runs.csv"
+        suffix = f"_{args.tag}" if args.tag else ""
+        path = ROOT / "results" / f"{args.method}_{args.func}{suffix}_runs.csv"
         save_rows(path, rows)
         summary = summarize(rows)
         print("| Метод | Лучшее f | Медиана f | Худшее f | Доля успехов | Среднее время, с | Среднее NFE |")
